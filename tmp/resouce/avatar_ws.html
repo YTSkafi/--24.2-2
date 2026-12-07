@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>AI Avatar</title>
+    <style>
+        html, body {
+            margin: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: transparent;
+        }
+
+        #avatar {
+            display: block;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            object-position: center bottom;
+        }
+
+        #status {
+            position: fixed;
+            left: 10px;
+            bottom: 8px;
+            padding: 3px 7px;
+            border-radius: 5px;
+            background: rgba(0, 0, 0, 0.6);
+            color: #b8ffb8;
+            font: 12px Consolas, monospace;
+        }
+    </style>
+</head>
+<body>
+    <img id="avatar" src="images/default.png" alt="">
+    <div id="status" hidden></div>
+
+    <script>
+        const img = document.getElementById("avatar");
+        const status = document.getElementById("status");
+        const debug = location.search.includes("debug");
+
+        if (debug) {
+            status.hidden = false;
+        }
+
+        let retry = 500;
+
+        function connect() {
+            const url = location.protocol === "file:"
+                ? "ws://127.0.0.1:8765/ws"
+                : `ws://${location.host}/ws`;
+            const ws = new WebSocket(url);
+
+            ws.onopen = () => {
+                retry = 500;
+                status.textContent = "connected";
+            };
+
+            ws.onmessage = (event) => {
+                let msg;
+                try {
+                    msg = JSON.parse(event.data);
+                } catch {
+                    return;
+                }
+
+                if (msg.type !== "avatar" || !msg.data) {
+                    return;
+                }
+
+                img.src = `data:${msg.mime};base64,${msg.data}`;
+                img.dataset.seq = msg.seq;
+                status.textContent = `#${msg.seq} ${msg.name}`;
+            };
+
+            ws.onclose = () => {
+                status.textContent = "reconnect...";
+                setTimeout(connect, retry);
+                retry = Math.min(retry * 2, 5000);
+            };
+        }
+
+        connect();
+    </script>
+</body>
+</html>
