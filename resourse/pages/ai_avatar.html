@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<style>
+    html,
+    body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: transparent;
+    }
+
+    #avatar-area {
+        position: absolute;
+        left: 0;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        display: flex;
+        align-items: flex-end;
+        justify-content: center;
+        overflow: visible;
+    }
+
+    #avatar {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        object-position: center bottom;
+        transform-origin: center bottom;
+        user-select: none;
+        pointer-events: none;
+        will-change: transform;
+    }
+
+</style>
+</head>
+<body>
+<div id="avatar-area">
+    <img id="avatar" src="" draggable="false">
+</div>
+<script>
+
+const area = document.getElementById("avatar-area");
+const avatar = document.getElementById("avatar");
+const SETTINGS = {
+    avatar: "../images/avatar.png",
+    threshold: 0.035,
+    maxVolume: 0.20,
+    minJump: 0,
+    maxJump: 55,
+    maxRotation: 7.5,
+    smoothing: 0.65,
+    attack: 0,
+    release: 140,
+    maxScale: 1.04,
+    marginLeft: 0,
+    marginRight: 0,
+    marginTop: 0,
+    marginBottom: 0
+};
+let targetVolume = 0;
+let currentVolume = 0;
+let currentJump = 0;
+let currentRotation = 0;
+let currentScale = 1;
+let targetJump = 0;
+let targetRotation = 0;
+let targetScale = 1;
+let lastFrame = performance.now();
+let lastSound = performance.now();
+let loadedAvatarPath = "";
+let baseAvatarPath = "";
+let currentEmotion = "neutral";
+let emotionPaths = {};
+
+function setAvatarImage(path) {
+    if (!path) {
+        if (loadedAvatarPath) avatar.removeAttribute("src");
+        loadedAvatarPath = "";
+        return;
+    }
+
+    let value = String(path).trim().replace(/\\/g, "/");
+
+    if (/^[a-zA-Z]:\//.test(value)) value = "file:///" + value;
+    else if (!/^(https?:|file:|data:|blob:)/i.test(value) && !value.startsWith("/")) value = "file:///" + value;
+
+    if (value === loadedAvatarPath) return;
+    loadedAvatarPath = value;
+    avatar.src = value;
+    avatar.onerror = () => console.error("[AI AVATAR] Не удалось загрузить изображение:", value);
+    avatar.onload = () => console.log("[AI AVATAR] Изображение загружено:", value);
+}
+
+function updateEmotionImage() {
+    const emotionPath = String(emotionPaths[currentEmotion] || "").trim();
+    setAvatarImage(emotionPath || baseAvatarPath || SETTINGS.avatar);
+}
+
+function readNumber(data, key, fallback) {
+    const value = Number(data[key]);
+    return Number.isFinite(value) ? value : fallback;
+}
+
+function applySettings(data) {
+    if (typeof data.avatar === "string") {
+        SETTINGS.avatar = data.avatar;
+        baseAvatarPath = data.avatar;
+    }
+
+    if (data.emotion_paths && typeof data.emotion_paths === "object") {
+        emotionPaths = data.emotion_paths;
+    }
+
+    if (typeof data.emotion === "string") currentEmotion = data.emotion;
+    updateEmotionImage();
+
+    SETTINGS.threshold = readNumber(data, "threshold", 0.035);
+    SETTINGS.maxVolume = readNumber(data, "max_volume", 0.20);
+    SETTINGS.minJump = readNumber(data, "min_jump", 0);
+    SETTINGS.maxJump = readNumber(data, "max_jump", 55);
+    SETTINGS.maxRotation = readNumber(data, "max_rotation", 7.5);
+    SETTINGS.smoothing = readNumber(data, "smoothing", 0.65);
+    SETTINGS.attack = readNumber(data, "attack", 0);
+    SETTINGS.release = readNumber(data, "release", 140);
+    SETTINGS.maxScale = readNumber(data, "max_scale", 1.04);
+    SETTINGS.marginLeft = readNumber(data, "margin_left", 0);
+    SETTINGS.marginRight = readNumber(data, "margin_right", 0);
+    SETTINGS.marginTop = readNumber(data, "margin_top", 0);
+    SETTINGS.marginBottom = readNumber(data, "margin_bottom", 0);
+
+    area.style.left = SETTINGS.marginLeft + "px";
+    area.style.right = SETTINGS.marginRight + "px";
+    area.style.top = SETTINGS.marginTop + "px";
+    area.style.bottom = SETTINGS.marginBottom + "px";
+}
+
+function applyVolume(data) {
+    targetVolume = Number(data.volume) || 0;
+}
+
+function calculateJump(volume) {
+    if (volume <= SETTINGS.threshold) {
+        return SETTINGS.minJump;
+    }
+
+    const range = SETTINGS.maxVolume - SETTINGS.threshold;
+
+    if (range <= 0) {
+        return SETTINGS.maxJump;
+    }
+
+    let value = (volume - SETTINGS.threshold) / range;
+
+    value = Math.max(0, Math.min(1, value));
+
+    return (SETTINGS.minJump + value * (SETTINGS.maxJump - SETTINGS.minJump));
+}
+
+function calculateRotation(volume, now) {
+    if (volume <= SETTINGS.threshold) {
+        return 0;
+    }
+
+    const range = SETTINGS.maxVolume - SETTINGS.threshold;
+
+    if (range <= 0) {
+        return SETTINGS.maxRotation;
+    }
+
+    let value = (volume - SETTINGS.threshold) / range;
+    value = Math.max(0, Math.min(1, value));
+    const direction = Math.sin(now * 0.008);
+
+    return (direction * value * SETTINGS.maxRotation);
+}
+
+let socket = null;
+let reconnectTimer = null;
+let reconnectDelay = 500;
+let pageIsClosing = false;
+
+function scheduleReconnect() {
+    if (pageIsClosing || reconnectTimer !== null) return;
+    reconnectTimer = setTimeout(function () {
+        reconnectTimer = null;
+        connect();
+    }, reconnectDelay);
+    reconnectDelay = Math.min(3000, Math.round(reconnectDelay * 1.5));
+}
+
+function connect() {
+    if (pageIsClosing) return;
+    if (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) return;
+
+    try {
+        socket = new WebSocket("ws://127.0.0.1:8764");
+    } catch (error) {
+        scheduleReconnect();
+        return;
+    }
+
+    socket.onopen = function () {
+        reconnectDelay = 500;
+        console.log("[AI AVATAR] WebSocket подключён");
+    };
+
+    socket.onmessage = function (event) {
+        try {
+            const data = JSON.parse(event.data);
+            if (data.type === "settings" || typeof data.threshold === "number") applySettings(data);
+            if (typeof data.avatar === "string") baseAvatarPath = data.avatar;
+            if (data.emotion_paths && typeof data.emotion_paths === "object") emotionPaths = data.emotion_paths;
+            if (typeof data.emotion === "string") currentEmotion = data.emotion;
+            updateEmotionImage();
+            if (typeof data.volume === "number") targetVolume = Math.max(0, Math.min(1, data.volume));
+        } catch (error) {
+            console.error("[AI AVATAR] Ошибка сообщения WebSocket:", error);
+        }
+    };
+
+    socket.onclose = function () {
+        socket = null;
+        if (!pageIsClosing) scheduleReconnect();
+    };
+
+    socket.onerror = function () {
+        try { if (socket) socket.close(); } catch (error) {}
+    };
+}
+
+window.addEventListener("beforeunload", function () {
+    pageIsClosing = true;
+    if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    try { if (socket) socket.close(); } catch (error) {}
+});
+
+function animate(now) {
+    const dt = now - lastFrame;
+    lastFrame = now;
+
+    if (targetVolume > currentVolume) {
+        if (SETTINGS.attack <= 0) {
+            currentVolume = targetVolume;
+        }
+        else {
+            const factor = Math.min(1, dt / SETTINGS.attack);
+            currentVolume += (targetVolume - currentVolume) * factor;
+        }
+
+    }
+    else {
+        if (SETTINGS.release <= 0) {
+            currentVolume = targetVolume;
+        }
+        else {
+            const factor = Math.min(1, dt / SETTINGS.release);
+            currentVolume += (targetVolume - currentVolume) * factor;
+        }
+
+    }
+
+    const smoothing = Math.max(0, Math.min(0.99, SETTINGS.smoothing));
+    currentVolume = currentVolume * smoothing + targetVolume * (1 - smoothing);
+    targetJump = calculateJump(currentVolume);
+    targetRotation = calculateRotation(currentVolume, now);
+
+    let scaleValue = 0;
+
+    if (SETTINGS.maxVolume > 0) {
+        scaleValue = currentVolume / SETTINGS.maxVolume;
+    }
+
+    scaleValue = Math.max(0, Math.min(1, scaleValue));
+    targetScale = 1 + scaleValue * (SETTINGS.maxScale - 1);
+    currentJump += (targetJump - currentJump) * 0.25;
+    currentRotation += (targetRotation - currentRotation) * 0.20;
+    currentScale += (targetScale - currentScale) * 0.20;
+
+    const idlePhase = now * 0.00135;
+    const idleWeight = Math.max(0, Math.min(1, 1 - currentVolume / Math.max(SETTINGS.threshold * 4, 0.01)));
+    const idleY = Math.sin(idlePhase) * 1.6 * idleWeight;
+    const idleRotation = Math.sin(idlePhase * 0.72) * 0.55 * idleWeight;
+    const idleScale = 1 + Math.sin(idlePhase * 0.9) * 0.003 * idleWeight;
+
+    avatar.style.transform =
+        "translateY(" + (-currentJump + idleY) + "px) " +
+        "rotate(" + (currentRotation + idleRotation) + "deg) " +
+        "scale(" + (currentScale * idleScale) + ")";
+
+    requestAnimationFrame(animate);
+}
+
+connect();
+
+requestAnimationFrame(animate);
+
+</script>
+
+</body>
+
+</html>
